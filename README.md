@@ -506,14 +506,14 @@ Google's published limits ([source](https://developers.google.com/webmaster-tool
 Optional, and it works alongside the fixed tokens: the server accepts a fixed token or an OAuth access token. With OAuth, a client gets its credentials the first time it connects and renews them by itself:
 
 1. The client calls the MCP endpoint without a token. The `401` tells it where the server's OAuth metadata is (`/.well-known/oauth-protected-resource/<path>`).
-2. It registers itself at `/register` (this alone grants nothing) and opens your browser at `/authorize`.
+2. It registers itself at `/register` (this alone grants nothing) and opens your browser at `/authorize`. Its redirect URIs must use https, or plain http only on `localhost`, `127.0.0.1` or `[::1]` (as Claude Code does).
 3. You sign in with Google. Only verified accounts listed in `MCP_OAUTH_ALLOWED_EMAILS` get further.
 4. A consent page shows which client is asking, where the code will be sent and when access ends. Click **Approve**. This step matters even after the Google sign-in: anyone can register a client and send you a sign-in link, and if you're already signed in to Google, Google may not ask you anything.
-5. The client gets an access token (valid for one hour) and a refresh token. Each refresh gives a new pair, and a refresh token that is used twice is treated as stolen: the whole sign-in is revoked. The one exception covers retries and parallel requests: for 60 seconds after a refresh, the refresh token just used may be sent again for another working pair. Once any of those new refresh tokens is used, the others stop working.
+5. The client gets an access token (valid for one hour) and a refresh token, both usable only at this server: a client that asks for a token for another resource (RFC 8707 `resource`) is refused. Each refresh gives a new pair, and a refresh token that is used twice is treated as stolen: the whole sign-in is revoked, however long ago the token was first used. The one exception covers retries and parallel requests: for 60 seconds after a refresh, the refresh token just used may be sent again for another working pair. Once any of those new refresh tokens is used, the others stop working.
 
 **How long it lasts.** A sign-in ends at 00:00 UTC on the date shown on the consent page: the day you approved it plus `MCP_AUTH_TOKEN_TTL_DAYS` (default 90). Refreshing never extends it. In the last 14 days, tool results carry a `tokenNotice` asking you to reconnect; then the client asks you to sign in again. `MCP_AUTH_AUTO_EXPIRE` applies only to fixed tokens.
 
-**Connected clients.** Open `https://<your server>/clients` and sign in with Google to see every sign-in (client, where codes go, approved, expires, last used) and the fixed tokens. **Revoke** cuts a client off at once; **Revoke all** cuts off every OAuth client, but not fixed tokens.
+**Connected clients.** Open `https://<your server>/clients` and sign in with Google to see every sign-in (client, where codes go, approved, expires, last used) and the fixed tokens. **Revoke** cuts a client off at once; **Revoke all** cuts off every OAuth client, but not fixed tokens. The page confirms a revocation only once it is saved to disk.
 
 **Setup, once:**
 
@@ -523,22 +523,25 @@ Optional, and it works alongside the fixed tokens: the server accepts a fixed to
 
    ```bash
    dokku nginx:set gsc-mcp x-forwarded-for-value '$proxy_add_x_forwarded_for'
+   dokku checks:disable gsc-mcp   # stop the old container before starting the new one; see "Updating" below
    dokku config:set gsc-mcp MCP_PUBLIC_URL=https://gsc-mcp.example.com GOOGLE_OAUTH_CLIENT_ID=… \
      GOOGLE_OAUTH_CLIENT_SECRET=… MCP_OAUTH_ALLOWED_EMAILS=you@example.com TRUST_PROXY=2   # 2 = Cloudflare + nginx
    ```
 
 4. Check: `curl -s https://<your server>/.well-known/oauth-authorization-server` lists the endpoints.
 
-The OAuth endpoints and pages are served at the root of the domain (`/.well-known/…`, `/register`, `/authorize`, `/token`, `/revoke`, `/oauth/…`, `/clients`), so a reverse proxy must pass those paths to the server, not only the MCP path (see the nginx example in [Put it behind HTTPS](#4-put-it-behind-https)). If `ALLOWED_HOSTS` is set, it must include the host of `MCP_PUBLIC_URL`; the server refuses to start otherwise. Only hashes of tokens are stored, in `DATA_DIR/oauth-state.json`; a copy of that file can't be used to call the server. Registered clients are always treated as public clients (PKCE protects the code exchange), so no client secret is stored either.
+The OAuth endpoints and pages are served at the root of the domain (`/.well-known/…`, `/register`, `/authorize`, `/token`, `/revoke`, `/oauth/…`, `/clients`), so a reverse proxy must pass those paths to the server, not only the MCP path (see the nginx example in [Put it behind HTTPS](#4-put-it-behind-https)). If `ALLOWED_HOSTS` is set, it must include the host of `MCP_PUBLIC_URL`; the server refuses to start otherwise. Only hashes of tokens are stored, in `DATA_DIR/oauth-state.json`; a copy of that file can't be used to call the server. The proxy's access log records the Google sign-in code in `/oauth/google/callback` URLs; it works only once and is already used when the line is written, but keep that log private anyway. Registered clients are always treated as public clients (PKCE protects the code exchange), so no client secret is stored either.
 
 ### Rotating credentials
 
 **A bearer token**, with no downtime (the commands are for Dokku; with Docker Compose, edit `.env` and run `docker compose up -d`):
 
-1. Generate a new token (`node dist/issueToken.js grok-new`, or `openssl rand -hex 32` without auto-expire) and add it next to the old one, e.g. `MCP_AUTH_TOKENS=grok:<old>,grok-new:<new>` (`dokku config:set gsc-mcp MCP_AUTH_TOKENS=...`, which restarts the app).
+1. Generate a new token (`node dist/issueToken.js grok-new`, or `openssl rand -hex 32` without auto-expire) and add it to `MCP_AUTH_TOKENS`, keeping the old one wherever it is now (`dokku config:set gsc-mcp MCP_AUTH_TOKENS=...`, which restarts the app):
+   - If the old token is in `MCP_AUTH_TOKENS`, list both: `MCP_AUTH_TOKENS=grok:<old>,grok-new:<new>`.
+   - If the old token is in `MCP_AUTH_TOKEN`, leave it there and add only the new one: `MCP_AUTH_TOKENS=grok-new:<new>`. Don't copy the old token into `MCP_AUTH_TOKENS` too: a token listed in both makes the server refuse to start ("the same token is listed twice").
 2. Switch the client to the new token.
-3. Check the logs (`dokku logs gsc-mcp`) until requests arrive only as `grok-new`.
-4. Remove the old token: `MCP_AUTH_TOKENS=grok:<new>`.
+3. Check the logs (`dokku logs gsc-mcp`) until no request arrives under the old token's name. A token from `MCP_AUTH_TOKEN` has no name, so the logs show its fingerprint (`sha256:` and 8 hex characters).
+4. Remove the old token from where it is: `MCP_AUTH_TOKENS=grok-new:<new>`, or `dokku config:unset gsc-mcp MCP_AUTH_TOKEN` if it was in `MCP_AUTH_TOKEN`. A token left in `MCP_AUTH_TOKEN` keeps working however `MCP_AUTH_TOKENS` changes.
 
 If a token has leaked, skip the waiting: remove it at once, then update the client.
 
@@ -576,7 +579,7 @@ docker compose up -d --build      # Docker Compose
 # or (Dokku): dokku git:sync --build gsc-mcp https://github.com/MichalBrylKaminski/gsc-mcp.git master
 ```
 
-Quota counters and pauses survive the update, because they live in `DATA_DIR`.
+Quota counters, pauses and OAuth sign-ins survive the update, because they live in `DATA_DIR`. Run only one server process per `DATA_DIR`: each keeps its state in memory and saves all of it, so a second process's saves overwrite the first's. Dokku's default zero-downtime deploy runs the old and new containers side by side for about a minute, and the old one's last save can undo a revocation or token made in the new one. With OAuth on, turn that off once with `dokku checks:disable gsc-mcp`: Dokku then stops the old container before starting the new one, at the cost of a few seconds of downtime per deploy (and if a new build fails to start, the app stays down until you fix or roll back).
 
 ## Development
 

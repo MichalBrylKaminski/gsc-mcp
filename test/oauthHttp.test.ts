@@ -275,6 +275,31 @@ describe('OAuth flow', () => {
     expect(await bad.json()).toMatchObject({ error: 'invalid_grant' });
   });
 
+  it('refuses a token for another resource (RFC 8707)', async () => {
+    const reg = (await (
+      await fetch(`${app.base}/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ redirect_uris: ['http://127.0.0.1:9/cb'], token_endpoint_auth_method: 'none' }) })
+    ).json()) as { client_id: string };
+    const authorize = new URL(`${app.base}/authorize`);
+    const params = { response_type: 'code', client_id: reg.client_id, redirect_uri: 'http://127.0.0.1:9/cb', code_challenge: pkce().challenge, code_challenge_method: 'S256', state: 'xyz', resource: 'https://evil.example/mcp' };
+    for (const [k, v] of Object.entries(params)) authorize.searchParams.set(k, v);
+    const res = await fetch(authorize, { redirect: 'manual' });
+    expect(res.status).toBe(302);
+    const back = new URL(res.headers.get('location')!);
+    expect(back.origin + back.pathname).toBe('http://127.0.0.1:9/cb');
+    expect(back.searchParams.get('error')).toBe('invalid_target');
+    expect(back.searchParams.get('state')).toBe('xyz');
+
+    const token = await fetch(`${app.base}/token`, form({ grant_type: 'refresh_token', refresh_token: 'x.y', client_id: reg.client_id, resource: 'https://evil.example/mcp' }));
+    expect(token.status).toBe(400);
+    expect(((await token.json()) as { error: string }).error).toBe('invalid_target');
+  });
+
+  it('refuses plain http redirect URIs outside loopback', async () => {
+    const reg = await fetch(`${app.base}/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ redirect_uris: ['http://grok.example/cb'], token_endpoint_auth_method: 'none' }) });
+    expect(reg.status).toBe(400);
+    expect(((await reg.json()) as { error: string }).error).toBe('invalid_client_metadata');
+  });
+
   it('lets a client revoke its token', async () => {
     const c = await toConsentPage(app.base, app.g);
     const approved = await fetch(`${app.base}/oauth/consent`, form({ consentId: c.consentId!, csrf: c.csrf!, decision: 'approve' }));
@@ -339,6 +364,10 @@ describe('OAuth mounting', () => {
       for (let i = 0; i < 30; i++) expect((await signIn('203.0.113.7')).status).toBe(302);
       expect((await signIn('203.0.113.7')).status).toBe(429);
       expect((await signIn('198.51.100.1')).status).toBe(302);
+      // IPv6 clients count per /56 network, as in the SDK's own limits.
+      for (let i = 0; i < 30; i++) expect((await signIn(`2001:db8:0:${i.toString(16)}::${i + 1}`)).status).toBe(302);
+      expect((await signIn('2001:db8:0:ff::abcd')).status).toBe(429);
+      expect((await signIn('2001:db8:0:100::1')).status).toBe(302);
     } finally {
       await app.close();
     }

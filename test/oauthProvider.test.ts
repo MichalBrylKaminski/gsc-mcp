@@ -1,4 +1,4 @@
-import { InvalidGrantError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { InvalidGrantError, InvalidTargetError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthorizationParams } from '@modelcontextprotocol/sdk/server/auth/provider.js';
 import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { Response } from 'express';
@@ -24,6 +24,7 @@ function fakeRes() {
 }
 
 const CLIENT: OAuthClientInformationFull = { client_id: 'grok', client_name: 'Grok', redirect_uris: ['https://grok.example/cb'], token_endpoint_auth_method: 'none' };
+const RESOURCE = new URL('https://gsc.example/gsc-mcp');
 const PARAMS: AuthorizationParams = { codeChallenge: 'challenge-abc', redirectUri: 'https://grok.example/cb', state: 'client-state' };
 
 function setup(allowedEmails = ['owner@example.com']) {
@@ -31,7 +32,7 @@ function setup(allowedEmails = ['owner@example.com']) {
   const { logger, calls } = spyLogger();
   const store = new OAuthStore({ ttlDays: 90, logger });
   store.registerClient(CLIENT);
-  const provider = new GscOAuthProvider({ store, google: g.google, allowedEmails, ttlDays: 90, logger });
+  const provider = new GscOAuthProvider({ store, google: g.google, allowedEmails, ttlDays: 90, resourceUrl: RESOURCE, logger });
   return { g, store, provider, calls };
 }
 
@@ -270,7 +271,7 @@ describe('GscOAuthProvider', () => {
     const g = fakeGoogle();
     const store = new OAuthStore({ file, ttlDays: 90, logger: silentLogger });
     store.registerClient(CLIENT);
-    const provider = new GscOAuthProvider({ store, google: g.google, allowedEmails: ['owner@example.com'], ttlDays: 90, logger: silentLogger });
+    const provider = new GscOAuthProvider({ store, google: g.google, allowedEmails: ['owner@example.com'], ttlDays: 90, resourceUrl: RESOURCE, logger: silentLogger });
     const { res } = fakeRes();
     await provider.authorize(CLIENT, PARAMS, res);
     const ret = await provider.handleGoogleReturn({ state: g.lastState(), code: g.lastState() });
@@ -280,6 +281,53 @@ describe('GscOAuthProvider', () => {
     expect(new OAuthStore({ file, ttlDays: 90, logger: silentLogger }).verifyAccess(t1.access_token)).toBeDefined();
     const t2 = await provider.exchangeRefreshToken(CLIENT, t1.refresh_token!);
     expect(new OAuthStore({ file, ttlDays: 90, logger: silentLogger }).refresh(CLIENT.client_id, t2.refresh_token!).access_token).toBeTruthy();
+  });
+
+  it('saves revocations to disk before answering', async () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'gsc-mcp-provider-')), 'oauth-state.json');
+    const g = fakeGoogle();
+    const store = new OAuthStore({ file, ttlDays: 90, logger: silentLogger });
+    store.registerClient(CLIENT);
+    const provider = new GscOAuthProvider({ store, google: g.google, allowedEmails: ['owner@example.com'], ttlDays: 90, resourceUrl: RESOURCE, logger: silentLogger });
+    const connect = async () => {
+      const { res } = fakeRes();
+      await provider.authorize(CLIENT, PARAMS, res);
+      const ret = await provider.handleGoogleReturn({ state: g.lastState(), code: g.lastState() });
+      if (ret.kind !== 'consent') throw new Error('expected consent');
+      const code = new URL((provider.decideConsent(ret.consentId, ret.csrf, true) as { url: string }).url).searchParams.get('code')!;
+      return provider.exchangeAuthorizationCode(CLIENT, code);
+    };
+    const onDisk = () => new OAuthStore({ file, ttlDays: 90, logger: silentLogger }).grants();
+
+    const t1 = await connect();
+    await provider.revokeToken(CLIENT, { token: t1.access_token });
+    expect(onDisk()).toEqual([]);
+
+    const t2 = await connect();
+    await provider.exchangeRefreshToken(CLIENT, t2.refresh_token!);
+    vi.setSystemTime(Date.now() + 61_000);
+    await expect(provider.exchangeRefreshToken(CLIENT, t2.refresh_token!)).rejects.toThrow(/already used/);
+    expect(onDisk()).toEqual([]);
+  });
+
+  it('issues tokens only for its own MCP endpoint (RFC 8707 resource)', async () => {
+    const p = setup();
+    const { res } = fakeRes();
+    for (const resource of ['https://evil.example/gsc-mcp', 'https://gsc.example/other', 'https://gsc.example/', 'http://gsc.example/gsc-mcp']) {
+      await expect(p.provider.authorize(CLIENT, { ...PARAMS, resource: new URL(resource) }, res)).rejects.toThrow(InvalidTargetError);
+    }
+    expect(p.g.issued).toHaveLength(0);
+    for (const resource of [RESOURCE, new URL('https://gsc.example/gsc-mcp/')]) await p.provider.authorize(CLIENT, { ...PARAMS, resource }, res);
+    expect(p.g.issued).toHaveLength(2);
+
+    const { ret } = await toConsent(p);
+    if (ret.kind !== 'consent') throw new Error('expected consent');
+    const code = new URL((p.provider.decideConsent(ret.consentId, ret.csrf, true) as { url: string }).url).searchParams.get('code')!;
+    const evil = new URL('https://evil.example/mcp');
+    await expect(p.provider.exchangeAuthorizationCode(CLIENT, code, undefined, undefined, evil)).rejects.toThrow(InvalidTargetError);
+    const t = await p.provider.exchangeAuthorizationCode(CLIENT, code, undefined, undefined, RESOURCE);
+    await expect(p.provider.exchangeRefreshToken(CLIENT, t.refresh_token!, undefined, evil)).rejects.toThrow(InvalidTargetError);
+    expect((await p.provider.exchangeRefreshToken(CLIENT, t.refresh_token!, undefined, RESOURCE)).access_token).toBeTruthy();
   });
 
   it('creates the grant only when the code is exchanged', async () => {

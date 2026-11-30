@@ -1,5 +1,6 @@
 import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { ipKeyGenerator } from 'express-rate-limit';
 import type { ClientInfo } from '../auth.js';
 import type { Logger } from '../logger.js';
 import { clearedSignInCookie, clientsRoutes, OwnerSessions, readCookie, SESSION_COOKIE, sessionCookie, SIGNIN_COOKIE } from './clients.js';
@@ -37,7 +38,8 @@ const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
 export function oauthRouter(o: OAuthRouterOptions): express.Router {
   const router = express.Router();
   const sessions = new OwnerSessions();
-  // Each callback may cost a request to Google; real sign-ins need a handful.
+  // Each callback may cost a request to Google; real sign-ins need a handful. Keyed like the SDK's own limits:
+  // an IPv6 client by its /56 network, since one user may hold many addresses in it.
   const callbacks = new RateLimit(CALLBACK_LIMIT, CALLBACK_WINDOW_MS);
   router.use(
     mcpAuthRouter({
@@ -56,7 +58,7 @@ export function oauthRouter(o: OAuthRouterOptions): express.Router {
     let ret;
     try {
       // Only callbacks that would reach Google count toward the limit.
-      ret = await o.provider.handleGoogleReturn({ state, code: str(req.query.code), error: str(req.query.error) }, binding, () => callbacks.take(req.ip ?? 'unknown'));
+      ret = await o.provider.handleGoogleReturn({ state, code: str(req.query.code), error: str(req.query.error) }, binding, () => callbacks.take(ipKeyGenerator(req.ip ?? 'unknown')));
     } catch (err) {
       o.logger.error('sign-in callback failed', { error: safeReason(err) });
       return sendPage(res, 500, errorPage('Sign-in failed. Start the connection again from your client.'));

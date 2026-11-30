@@ -24,7 +24,6 @@ export const RECENT_CLIENT_MS = 900_000;
 export const LAST_USED_FLUSH_MS = 60_000;
 export const CLIENT_NAME_MAX = 64;
 const MAX_REDIRECT_URIS = 10;
-const MAX_USED_REFRESH_HASHES = 100;
 const MAX_METADATA_STRING = 2048;
 
 /** What the Connected clients page and logs may know about a grant. */
@@ -61,8 +60,12 @@ interface StoredGrant {
   refreshHashes: string[];
   /** The refresh token exchanged last and when, for REFRESH_REUSE_GRACE_MS. */
   lastRefresh?: { hash: string; at: number };
-  /** Refresh tokens already exchanged or retired, oldest first; seeing one again means it was copied. */
-  usedRefreshHashes: string[];
+  /**
+   * Hash of the grant's refresh family: a secret that starts every refresh token the grant
+   * issues (`<family>.<secret>`). A token of the family that isn't live (and isn't a grace
+   * repeat) was exchanged or retired before, so it was copied; however old it is.
+   */
+  refreshFamily?: string;
 }
 
 type StoredClient = OAuthClientInformationFull & { registeredAt: number };
@@ -84,7 +87,8 @@ export interface OAuthStoreOptions {
 const iso = (ms: number) => new Date(ms).toISOString();
 
 const isStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
-const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+/** Milliseconds a Date can hold (±8.64e15); anything else would make toISOString throw. */
+const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 8.64e15;
 
 function validClient(c: unknown): c is StoredClient {
   const x = c as StoredClient | null;
@@ -104,13 +108,34 @@ function validGrant(g: unknown): g is StoredGrant {
     Array.isArray(x.refreshHashes) &&
     x.refreshHashes.every(isStr) &&
     (x.lastRefresh === undefined || (!!x.lastRefresh && isStr(x.lastRefresh.hash) && isTime(x.lastRefresh.at))) &&
-    Array.isArray(x.usedRefreshHashes) &&
-    x.usedRefreshHashes.every(isStr)
+    (x.refreshFamily === undefined || isStr(x.refreshFamily))
   );
 }
 
 /** How a grant appears in logs and as ClientInfo.name: oauth:<client name>#<first 6 chars of the grant id>. */
 export const grantLabel = (g: { clientName: string; id: string }) => `oauth:${g.clientName}#${g.id.slice(0, 6)}`;
+
+/** The family part of a refresh token (`<family>.<secret>`), or undefined for anything else. */
+const familyOf = (token: string) => {
+  const dot = token.indexOf('.');
+  return dot > 0 ? token.slice(0, dot) : undefined;
+};
+
+/**
+ * Redirect URIs a client may register: https, http only on a loopback address (native
+ * apps like Claude Code, RFC 8252), or an app's own scheme (the SDK already refuses
+ * javascript:, data: and the like). Plain http elsewhere would send codes in the clear.
+ */
+function allowedRedirectUri(uri: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(uri);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:') return true;
+  return url.hostname === 'localhost' || url.hostname === '[::1]' || /^127(\.\d{1,3}){3}$/.test(url.hostname);
+}
 
 /** A client-chosen name, safe to show and log: no control or format characters, at most 64 characters. */
 export function cleanClientName(name: string | undefined): string {
@@ -126,8 +151,8 @@ export class OAuthStore {
   private readonly clients = new Map<string, StoredClient>();
   private readonly grantsById = new Map<string, StoredGrant>();
   private readonly byAccess = new Map<string, StoredGrant>();
-  private readonly byRefresh = new Map<string, StoredGrant>();
-  private readonly byUsedRefresh = new Map<string, StoredGrant>();
+  /** refresh family hash -> grant */
+  private readonly byFamily = new Map<string, StoredGrant>();
   /** grant id -> the UTC day its "expires soon" warning was last logged. */
   private readonly warnedOn = new Map<string, string>();
   private readonly file: JsonFile<State>;
@@ -168,8 +193,13 @@ export class OAuthStore {
   private index(g: StoredGrant): void {
     this.grantsById.set(g.id, g);
     for (const a of g.accessTokens) this.byAccess.set(a.hash, g);
-    for (const h of g.refreshHashes) this.byRefresh.set(h, g);
-    for (const h of g.usedRefreshHashes) this.byUsedRefresh.set(h, g);
+    if (g.refreshFamily) this.byFamily.set(g.refreshFamily, g);
+  }
+
+  /** The grant whose refresh family starts this token, if any. */
+  private grantForRefresh(token: string): StoredGrant | undefined {
+    const family = familyOf(token);
+    return family === undefined ? undefined : this.byFamily.get(sha256(family));
   }
 
   private save(): void {
@@ -212,6 +242,9 @@ export class OAuthStore {
     if (!uris.length || uris.length > MAX_REDIRECT_URIS || uris.some((u) => typeof u !== 'string' || u.length > MAX_METADATA_STRING)) {
       throw new InvalidClientMetadataError(`redirect_uris must list 1 to ${MAX_REDIRECT_URIS} URLs of at most ${MAX_METADATA_STRING} characters`);
     }
+    if (!uris.every(allowedRedirectUri)) {
+      throw new InvalidClientMetadataError('redirect_uris must use https, or http only on localhost, 127.0.0.1 or [::1]');
+    }
     const client: OAuthClientInformationFull = {
       client_id: given.client_id || randomUUID(),
       ...(given.client_id_issued_at !== undefined ? { client_id_issued_at: given.client_id_issued_at } : {}),
@@ -244,66 +277,71 @@ export class OAuthStore {
       expiresAt: expiryMs(g.expiresOn ?? expiryDayFor(this.opts.ttlDays, now)),
       accessTokens: [],
       refreshHashes: [],
-      usedRefreshHashes: [],
     };
     this.index(grant);
     this.save();
     return this.view(grant);
   }
 
-  /** A fresh access and refresh token for a grant; any refresh token it had stops working. */
+  /** A fresh access and refresh token for a grant, in a new refresh family; any refresh token it had stops working. */
   issueTokens(grantId: string): IssuedTokens {
     const g = this.grantsById.get(grantId);
     if (!g || Date.now() >= g.expiresAt) throw new InvalidGrantError('The sign-in has ended; sign in again.');
-    this.retireRefreshTokens(g);
-    return this.mint(g);
+    if (g.refreshFamily) this.byFamily.delete(g.refreshFamily);
+    const family = randomSecret();
+    g.refreshFamily = sha256(family);
+    this.byFamily.set(g.refreshFamily, g);
+    g.refreshHashes = [];
+    delete g.lastRefresh;
+    return this.mint(g, family);
   }
 
   /**
    * Exchanges a refresh token for a new pair. Each refresh token works once;
    * one that comes back after use was copied, so the whole grant is revoked.
+   * Every refresh token of a grant starts with the grant's secret family, so a
+   * spent one is recognised however many refreshes ago it was used.
    * The exception: the token exchanged last, presented again by its own client
    * within REFRESH_REUSE_GRACE_MS of that exchange, gets another pair, as often
    * as it comes (parallel requests may all refresh with it). The refresh tokens
    * those pairs carry live side by side until one of them is exchanged, which
    * retires the rest: so if a thief took one, whichever of the two refreshes
    * second presents a used token and the grant is revoked.
-   * Callers handing the tokens out should await flush() first, so a crash
-   * right after can't forget the new refresh token.
+   * Callers should await flush() before answering, whether this returns or
+   * throws: a crash right after can't then forget the new refresh token, or
+   * bring back a grant revoked for reuse.
    */
   refresh(clientId: string, refreshToken: string): IssuedTokens {
+    const g = this.grantForRefresh(refreshToken);
+    if (!g) throw new InvalidGrantError('Unknown refresh token.');
     const hash = sha256(refreshToken);
     const now = Date.now();
-    const reused = this.byUsedRefresh.get(hash);
-    if (reused) {
-      if (now >= reused.expiresAt) {
-        this.removeGrant(reused);
-        throw new InvalidGrantError('The sign-in has ended; sign in again.');
-      }
-      const last = reused.lastRefresh;
-      if (reused.clientId === clientId && last?.hash === hash && now - last.at < REFRESH_REUSE_GRACE_MS) {
-        this.opts.logger.warn('refresh token presented again within the grace period; issued another pair', { client: grantLabel(reused) });
-        return this.mint(reused);
-      }
-      this.opts.logger.error('refresh token reused', { client: grantLabel(reused), note: 'the grant was revoked; the client must sign in again' });
-      this.removeGrant(reused);
-      throw new InvalidGrantError('This refresh token was already used. The sign-in was revoked; sign in again.');
-    }
-    const g = this.byRefresh.get(hash);
-    if (!g || g.clientId !== clientId) throw new InvalidGrantError('Unknown refresh token.');
+    const live = g.refreshHashes.includes(hash);
+    if (live && g.clientId !== clientId) throw new InvalidGrantError('Unknown refresh token.');
     if (now >= g.expiresAt) {
       this.removeGrant(g);
       throw new InvalidGrantError('The sign-in has ended; sign in again.');
     }
-    this.retireRefreshTokens(g);
-    g.lastRefresh = { hash, at: now };
-    return this.mint(g);
+    const family = familyOf(refreshToken)!;
+    if (live) {
+      g.refreshHashes = [];
+      g.lastRefresh = { hash, at: now };
+      return this.mint(g, family);
+    }
+    const last = g.lastRefresh;
+    if (g.clientId === clientId && last?.hash === hash && now - last.at < REFRESH_REUSE_GRACE_MS) {
+      this.opts.logger.warn('refresh token presented again within the grace period; issued another pair', { client: grantLabel(g) });
+      return this.mint(g, family);
+    }
+    this.opts.logger.error('refresh token reused', { client: grantLabel(g), note: 'the grant was revoked; the client must sign in again' });
+    this.removeGrant(g);
+    throw new InvalidGrantError('This refresh token was already used. The sign-in was revoked; sign in again.');
   }
 
-  /** A new access token alongside the live ones, and a new refresh token alongside the live ones. */
-  private mint(g: StoredGrant): IssuedTokens {
+  /** A new access token alongside the live ones, and a new refresh token of `family` alongside the live ones. */
+  private mint(g: StoredGrant, family: string): IssuedTokens {
     const access = randomSecret();
-    const refresh = randomSecret();
+    const refresh = `${family}.${randomSecret()}`;
     const now = Date.now();
     const expiresAt = Math.min(now + ACCESS_TOKEN_TTL_MS, g.expiresAt);
     for (const a of g.accessTokens) if (now >= a.expiresAt) this.byAccess.delete(a.hash);
@@ -312,25 +350,11 @@ export class OAuthStore {
     g.accessTokens.push({ hash: accessHash, expiresAt });
     this.byAccess.set(accessHash, g);
     while (g.accessTokens.length > MAX_LIVE_TOKENS) this.byAccess.delete(g.accessTokens.shift()!.hash);
-    const refreshHash = sha256(refresh);
-    g.refreshHashes.push(refreshHash);
-    this.byRefresh.set(refreshHash, g);
-    while (g.refreshHashes.length > MAX_LIVE_TOKENS) this.markUsed(g, g.refreshHashes.shift()!);
+    g.refreshHashes.push(sha256(refresh));
+    // A refresh token pushed out here is spent: presenting it later revokes the grant.
+    while (g.refreshHashes.length > MAX_LIVE_TOKENS) g.refreshHashes.shift();
     this.save();
     return { access_token: access, token_type: 'bearer', expires_in: Math.max(0, Math.floor((expiresAt - now) / 1000)), refresh_token: refresh };
-  }
-
-  private retireRefreshTokens(g: StoredGrant): void {
-    for (const h of g.refreshHashes) this.markUsed(g, h);
-    g.refreshHashes = [];
-  }
-
-  private markUsed(g: StoredGrant, hash: string): void {
-    this.byRefresh.delete(hash);
-    g.usedRefreshHashes.push(hash);
-    this.byUsedRefresh.set(hash, g);
-    // Keep the most recent ones; an older copied token is still useless, just not detected as reuse.
-    while (g.usedRefreshHashes.length > MAX_USED_REFRESH_HASHES) this.byUsedRefresh.delete(g.usedRefreshHashes.shift()!);
   }
 
   /** The client behind a valid access token, or undefined. Records the use. */
@@ -352,8 +376,7 @@ export class OAuthStore {
 
   /** Revokes the grant behind an access or refresh token (RFC 7009); unknown tokens, or another client's, are ignored. */
   revokeToken(token: string, clientId?: string): void {
-    const hash = sha256(token);
-    const g = this.byAccess.get(hash) ?? this.byRefresh.get(hash) ?? this.byUsedRefresh.get(hash);
+    const g = this.byAccess.get(sha256(token)) ?? this.grantForRefresh(token);
     if (g && (clientId === undefined || g.clientId === clientId)) this.removeGrant(g);
   }
 
@@ -375,8 +398,7 @@ export class OAuthStore {
   private removeGrant(g: StoredGrant, save = true): void {
     this.grantsById.delete(g.id);
     for (const a of g.accessTokens) this.byAccess.delete(a.hash);
-    for (const h of g.refreshHashes) this.byRefresh.delete(h);
-    for (const h of g.usedRefreshHashes) this.byUsedRefresh.delete(h);
+    if (g.refreshFamily) this.byFamily.delete(g.refreshFamily);
     this.warnedOn.delete(g.id);
     if (save) this.save();
   }

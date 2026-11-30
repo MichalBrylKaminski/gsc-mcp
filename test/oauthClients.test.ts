@@ -105,6 +105,29 @@ describe('Connected clients page', () => {
     expect(await mcpStatus(b.token)).toBe(200);
   });
 
+  it('answers a revoke only once it is saved', async () => {
+    for (const path of ['/clients/revoke', '/clients/revoke-all']) {
+      const a = grantFor('Alpha');
+      const { cookie, csrf } = await signIn();
+      let release!: () => void;
+      const flush = vi.spyOn(app.store, 'flush').mockImplementation(() => new Promise<void>((r) => (release = r)));
+      try {
+        let answered = false;
+        const res = fetch(`${app.base}${path}`, { ...form({ csrf, grantId: a.grant.id }), headers: { 'content-type': 'application/x-www-form-urlencoded', cookie } }).then((r) => {
+          answered = true;
+          return r;
+        });
+        await vi.waitFor(() => expect(flush).toHaveBeenCalled());
+        await new Promise((r) => setTimeout(r, 50));
+        expect(answered).toBe(false);
+        release();
+        expect((await res).status).toBe(303);
+      } finally {
+        flush.mockRestore();
+      }
+    }
+  });
+
   it('revokes all grants and keeps fixed tokens', async () => {
     const a = grantFor('Alpha');
     const { cookie, csrf } = await signIn();

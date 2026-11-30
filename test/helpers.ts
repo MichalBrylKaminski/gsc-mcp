@@ -89,7 +89,7 @@ export async function startOAuthApp(opts: { allowedEmails?: string[]; logger?: L
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const publicUrl = new URL(base);
   const store = new OAuthStore({ ttlDays: 90, logger: opts.logger ?? silentLogger });
-  const provider = new GscOAuthProvider({ store, google: g.google, allowedEmails: opts.allowedEmails ?? ['owner@example.com'], ttlDays: 90, logger: opts.logger ?? silentLogger });
+  const provider = new GscOAuthProvider({ store, google: g.google, allowedEmails: opts.allowedEmails ?? ['owner@example.com'], ttlDays: 90, resourceUrl: new URL('/gsc-mcp', publicUrl), logger: opts.logger ?? silentLogger });
   const tokens = tokenRegistry([{ label: 'test', token: TOKEN }]);
   const app = createApp({
     tokens,

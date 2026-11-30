@@ -1,8 +1,9 @@
 import type { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/server/auth/clients.js';
-import { InvalidGrantError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { InvalidGrantError, InvalidTargetError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthorizationParams, OAuthServerProvider } from '@modelcontextprotocol/sdk/server/auth/provider.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { OAuthClientInformationFull, OAuthTokenRevocationRequest, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
+import { checkResourceAllowed } from '@modelcontextprotocol/sdk/shared/auth-utils.js';
 import type { Response } from 'express';
 import { authInfoFor, expiryDayFor } from '../auth.js';
 import type { Logger } from '../logger.js';
@@ -68,6 +69,8 @@ export interface GscOAuthProviderOptions {
   /** Lowercased emails that may approve clients and open the clients page. */
   allowedEmails: string[];
   ttlDays: number;
+  /** The MCP endpoint (MCP_PUBLIC_URL + MCP_PATH): the only resource (RFC 8707) tokens are issued for. */
+  resourceUrl: URL;
   logger: Logger;
 }
 
@@ -112,6 +115,18 @@ export class GscOAuthProvider implements OAuthServerProvider {
     this.allowed = new Set(o.allowedEmails.map((e) => e.toLowerCase()));
   }
 
+  /**
+   * RFC 8707: a client that names the resource it wants a token for must name
+   * this server's MCP endpoint (or a path under it). Otherwise another MCP
+   * server could name this one as its authorization server and walk the owner
+   * into approving a token for it. Omitting `resource` is allowed.
+   */
+  private checkResource(resource: URL | undefined): void {
+    if (resource && !checkResourceAllowed({ requestedResource: resource, configuredResource: this.o.resourceUrl })) {
+      throw new InvalidTargetError(`This server issues tokens only for ${this.o.resourceUrl.href}.`);
+    }
+  }
+
   get clientsStore(): OAuthRegisteredClientsStore {
     return {
       getClient: (id) => this.o.store.getClient(id),
@@ -140,6 +155,7 @@ export class GscOAuthProvider implements OAuthServerProvider {
   }
 
   async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
+    this.checkResource(params.resource); // the SDK sends the error to the client's redirect URI
     this.makeRoom(this.pending, MAX_PENDING_PER_CLIENT, (v) => v.clientId === client.client_id);
     this.makeRoom(this.pending);
     const state = random();
@@ -251,7 +267,8 @@ export class GscOAuthProvider implements OAuthServerProvider {
    * fills it in at /authorize when a client with one registered URI leaves it
    * out, so it may be omitted here only when the code went to that one URI.
    */
-  async exchangeAuthorizationCode(client: OAuthClientInformationFull, authorizationCode: string, _codeVerifier?: string, redirectUri?: string): Promise<OAuthTokens> {
+  async exchangeAuthorizationCode(client: OAuthClientInformationFull, authorizationCode: string, _codeVerifier?: string, redirectUri?: string, resource?: URL): Promise<OAuthTokens> {
+    this.checkResource(resource);
     const c = this.take(this.codes, authorizationCode);
     if (!c || c.clientId !== client.client_id) throw new InvalidGrantError('Invalid or expired authorization code.');
     const implied = client.redirect_uris.length === 1 && client.redirect_uris[0] === c.redirectUri;
@@ -264,10 +281,15 @@ export class GscOAuthProvider implements OAuthServerProvider {
     return tokens;
   }
 
-  async exchangeRefreshToken(client: OAuthClientInformationFull, refreshToken: string): Promise<OAuthTokens> {
-    const tokens = this.o.store.refresh(client.client_id, refreshToken);
-    await this.o.store.flush(); // the old refresh token is spent; wait for the new one to be written (a failed write is logged)
-    return tokens;
+  async exchangeRefreshToken(client: OAuthClientInformationFull, refreshToken: string, _scopes?: string[], resource?: URL): Promise<OAuthTokens> {
+    this.checkResource(resource);
+    try {
+      return this.o.store.refresh(client.client_id, refreshToken);
+    } finally {
+      // Wait for the write before answering (a failed write is logged): the old refresh token is spent and the
+      // new one must be on disk, and a grant revoked for reuse must not come back after a crash.
+      await this.o.store.flush();
+    }
   }
 
   /**
@@ -283,5 +305,6 @@ export class GscOAuthProvider implements OAuthServerProvider {
   /** RFC 7009: a client can revoke only its own tokens; anything else is ignored. */
   async revokeToken(client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
     this.o.store.revokeToken(request.token, client.client_id);
+    await this.o.store.flush(); // confirm only once the revocation is on disk
   }
 }

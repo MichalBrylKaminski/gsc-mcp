@@ -208,6 +208,15 @@ describe('OAuthStore grants', () => {
     const t2 = store.issueTokens(g2.id);
     store.revokeToken(t2.refresh_token);
     expect(store.verifyAccess(t2.access_token)).toBeUndefined();
+
+    // A spent refresh token still names its grant.
+    const g3 = store.createGrant({ clientId: 'client-1', clientName: 'Grok', email: 'o@x.dev', redirectHost: 'x' });
+    const t3 = store.issueTokens(g3.id);
+    const t4 = store.refresh('client-1', t3.refresh_token);
+    store.revokeToken(t3.refresh_token, 'someone-else');
+    expect(store.verifyAccess(t4.access_token)).toBeDefined();
+    store.revokeToken(t3.refresh_token, 'client-1');
+    expect(store.verifyAccess(t4.access_token)).toBeUndefined();
   });
 
   it('revokeGrant and revokeAll', () => {
@@ -291,13 +300,37 @@ describe('OAuthStore clients', () => {
     expect(() => store.registerClient({ client_id: 'c100', redirect_uris: ['https://x/cb'] } as never)).toThrow(InvalidClientMetadataError);
   });
 
-  it('keeps only the latest 100 used refresh tokens per grant', () => {
+  it('recognises a spent refresh token however many refreshes ago it was used', () => {
     const { store, client, grant } = setup();
     let t = store.issueTokens(grant.id);
     const first = t.refresh_token;
-    for (let i = 0; i < 101; i++) t = store.refresh(client.client_id, t.refresh_token);
-    expect(() => store.refresh(client.client_id, first)).toThrow(InvalidGrantError); // too old to be recognised as reuse...
-    expect(store.grants()).toHaveLength(1); // ...so the grant stays
+    for (let i = 0; i < 500; i++) t = store.refresh(client.client_id, t.refresh_token);
+    expect(() => store.refresh(client.client_id, first)).toThrow(/already used/);
+    expect(store.grants()).toEqual([]);
+    expect(store.verifyAccess(t.access_token)).toBeUndefined();
+  });
+
+  it('a made-up token in a grant\'s family revokes it; other unknown tokens do not', () => {
+    const { store, client, grant } = setup();
+    const t = store.issueTokens(grant.id);
+    const [family, secret] = t.refresh_token.split('.');
+    expect(family).toMatch(/^[\w-]{43}$/);
+    expect(secret).toMatch(/^[\w-]{43}$/);
+    for (const unknown of ['never-issued', `other.${secret}`, `.${secret}`]) {
+      expect(() => store.refresh(client.client_id, unknown)).toThrow('Unknown refresh token.');
+    }
+    expect(store.grants()).toHaveLength(1);
+    expect(() => store.refresh(client.client_id, `${family}.forged`)).toThrow(/already used/);
+    expect(store.grants()).toEqual([]);
+  });
+
+  it('a new code exchange starts a new refresh family', () => {
+    const { store, client, grant } = setup();
+    const t1 = store.issueTokens(grant.id);
+    const t2 = store.issueTokens(grant.id);
+    expect(t2.refresh_token.split('.')[0]).not.toBe(t1.refresh_token.split('.')[0]);
+    expect(() => store.refresh(client.client_id, t1.refresh_token)).toThrow('Unknown refresh token.');
+    expect(store.refresh(client.client_id, t2.refresh_token).access_token).toBeTruthy();
   });
 
   it('frees a slot by pruning once the limit is reached', () => {
@@ -334,6 +367,17 @@ describe('OAuthStore clients', () => {
     expect(() => store.registerClient({ client_id: 'a', redirect_uris: [] } as never)).toThrow(InvalidClientMetadataError);
     expect(() => store.registerClient({ client_id: 'b', redirect_uris: Array(11).fill('https://x/cb') } as never)).toThrow(InvalidClientMetadataError);
     expect(() => store.registerClient({ client_id: 'c', redirect_uris: [`https://x/${'a'.repeat(3000)}`] } as never)).toThrow(InvalidClientMetadataError);
+    expect(() => store.registerClient({ client_id: 'd', redirect_uris: ['not a url'] } as never)).toThrow(InvalidClientMetadataError);
+  });
+
+  it('accepts plain http redirect URIs only on loopback addresses', () => {
+    const store = new OAuthStore({ file, ttlDays: 90, logger: silentLogger });
+    for (const uri of ['http://example.com/cb', 'http://10.0.0.5/cb', 'http://localhost.evil.com/cb', 'http://127.0.0.1.nip.io/cb']) {
+      expect(() => store.registerClient({ client_id: uri, redirect_uris: ['https://ok.example/cb', uri] } as never)).toThrow(/http only on localhost/);
+    }
+    for (const uri of ['http://localhost:3118/callback', 'http://127.0.0.1:50000/cb', 'http://[::1]:8080/cb', 'https://grok.com/cb', 'cursor://anysphere.cursor-mcp/oauth/callback']) {
+      expect(store.registerClient({ client_id: uri, redirect_uris: [uri] } as never).redirect_uris).toEqual([uri]);
+    }
   });
 
   it('assigns a client id when none is given', () => {
@@ -427,14 +471,19 @@ describe('OAuthStore persistence', () => {
     await store.flush();
     const state = JSON.parse(readFileSync(file, 'utf8'));
     state.clients.push(null, { client_id: 'no-time', redirect_uris: [] });
-    state.grants.push(null, { ...state.grants[0], id: 'no-expiry', expiresAt: undefined }, { ...state.grants[0], id: 'bad-time', createdAt: 'yesterday' });
+    state.grants.push(
+      null,
+      { ...state.grants[0], id: 'no-expiry', expiresAt: undefined, refreshFamily: undefined },
+      { ...state.grants[0], id: 'bad-time', createdAt: 'yesterday', refreshFamily: undefined },
+      { ...state.grants[0], id: 'past-dates', expiresAt: 1e20, refreshFamily: undefined }, // toISOString would throw on it
+    );
     writeFileSync(file, JSON.stringify(state));
     const { logger, calls } = spyLogger();
     const again = new OAuthStore({ file, ttlDays: 90, logger });
     expect(again.grants().map((g) => g.id)).toEqual([grant.id]);
     expect(again.verifyAccess(t.access_token)).toBeDefined();
     expect(again.getClient('no-time')).toBeUndefined();
-    expect(calls).toContainEqual(expect.objectContaining({ level: 'warn', msg: 'dropped malformed OAuth state entries', fields: expect.objectContaining({ dropped: 5 }) }));
+    expect(calls).toContainEqual(expect.objectContaining({ level: 'warn', msg: 'dropped malformed OAuth state entries', fields: expect.objectContaining({ dropped: 6 }) }));
   });
 
   it('works without a file', () => {

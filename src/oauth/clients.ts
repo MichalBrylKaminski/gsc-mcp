@@ -129,25 +129,28 @@ export function clientsRoutes(o: ClientsRoutesOptions): express.Router {
 
   const form = express.urlencoded({ extended: false, limit: '4kb' });
   /** Runs `act` only for a live session with the right csrf; otherwise 403. Then back to the list, unless `act` answered. */
-  const post = (path: string, act: (body: Record<string, unknown>, session: Session, id: string, res: Response) => void) =>
-    router.post(path, form, (req, res) => {
+  const post = (path: string, act: (body: Record<string, unknown>, session: Session, id: string, res: Response) => void | Promise<void>) =>
+    router.post(path, form, async (req, res) => {
       const { id, session } = sessionOf(req);
       const body = (req.body ?? {}) as Record<string, unknown>;
       const csrf = typeof body.csrf === 'string' ? body.csrf : '';
       if (!session || !id || !sameSecret(csrf, session.csrf)) {
         return sendPage(res, 403, errorPage('Your session has ended or this form is out of date. Open the Connected clients page again.'));
       }
-      act(body, session, id, res);
+      await act(body, session, id, res);
       if (!res.headersSent) res.set('Cache-Control', 'no-store').redirect(303, '/clients');
     });
 
-  post('/clients/revoke', (body, session) => {
+  // Each revoke waits for the write, so the page never shows a revocation a crash could undo.
+  post('/clients/revoke', async (body, session) => {
     const grantId = typeof body.grantId === 'string' ? body.grantId : '';
     const grant = o.store.revokeGrant(grantId);
     if (grant) o.logger.info('grant revoked', { client: grantLabel(grant), by: session.email });
+    await o.store.flush();
   });
-  post('/clients/revoke-all', (_body, session) => {
+  post('/clients/revoke-all', async (_body, session) => {
     o.logger.info('all grants revoked', { count: o.store.revokeAll(), by: session.email });
+    await o.store.flush();
   });
   post('/clients/sign-out', (_body, _session, id, res) => {
     o.sessions.delete(id);

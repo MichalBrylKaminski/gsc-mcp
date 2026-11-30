@@ -39,7 +39,7 @@ async function main() {
     const { publicUrl, googleClientId, googleClientSecret, allowedEmails } = config.oauth;
     const store = new OAuthStore({ file: join(config.DATA_DIR, 'oauth-state.json'), ttlDays: config.MCP_AUTH_TOKEN_TTL_DAYS, logger });
     const google = googleSignIn({ clientId: googleClientId, clientSecret: googleClientSecret, redirectUri: new URL('/oauth/google/callback', publicUrl).href });
-    const provider = new GscOAuthProvider({ store, google, allowedEmails, ttlDays: config.MCP_AUTH_TOKEN_TTL_DAYS, logger });
+    const provider = new GscOAuthProvider({ store, google, allowedEmails, ttlDays: config.MCP_AUTH_TOKEN_TTL_DAYS, resourceUrl: new URL(config.MCP_PATH, publicUrl), logger });
     oauth = {
       store,
       resourceMetadataUrl: resourceMetadataUrl(publicUrl, config.MCP_PATH),
